@@ -1,0 +1,10 @@
+target/
+
+# 引擎的本機產物：虛擬環境、模型快取（GB 等級）、執行期暫存與設定
+engine/.venv/
+engine/models/
+engine/tmp/
+engine/config.json
+__pycache__/
+*.pyc
+.DS_Store
