@@ -245,6 +245,14 @@ def get_model_dir() -> Path:
     return DEFAULT_HF_HOME
 
 
+def _reject_cache_subfolder(path: Path) -> None:
+    """拒絕選到 Hugging Face 快取內部的資料夾（hub、models--…）：模型會被放到錯的層級。"""
+    if path.name == "hub" or path.name.startswith("models--"):
+        raise ValueError(
+            f"{path} 是模型快取的內部資料夾，請改選它的上一層（例如 …/huggingface）。"
+        )
+
+
 def set_model_dir(
     path: str | Path, move_existing: bool = False, progress: Any = None
 ) -> Path:
@@ -256,6 +264,7 @@ def set_model_dir(
 
     report = _progress_reporter(progress)
     new_dir = Path(path).expanduser().resolve()
+    _reject_cache_subfolder(new_dir)
     old_dir = get_model_dir()
     new_dir.mkdir(parents=True, exist_ok=True)
 

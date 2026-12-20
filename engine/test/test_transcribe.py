@@ -15,6 +15,7 @@ from transcribe import (
     to_traditional,
     validate_cues,
     _asr_kwargs,
+    _reject_cache_subfolder,
 )
 
 
@@ -201,3 +202,15 @@ class SubtitleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RejectCacheSubfolderTest(unittest.TestCase):
+    def test_accepts_model_root(self):
+        from pathlib import Path
+        _reject_cache_subfolder(Path("/x/models/huggingface"))
+
+    def test_rejects_hub_and_repo_folders(self):
+        from pathlib import Path
+        for bad in ("/x/huggingface/hub", "/x/hub/models--mlx-community--Qwen3-ForcedAligner-0.6B-8bit"):
+            with self.subTest(path=bad), self.assertRaises(ValueError):
+                _reject_cache_subfolder(Path(bad))
