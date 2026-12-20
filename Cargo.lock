@@ -6490,6 +6490,7 @@ dependencies = [
 name = "taiwan-subtitle-gpui"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "gpui-kit",
 ]
 

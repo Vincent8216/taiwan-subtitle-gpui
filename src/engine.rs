@@ -4,7 +4,10 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::Sender;
+use futures::channel::mpsc::UnboundedSender;
+
+/// 子行程與背景執行緒送回 UI 的事件通道（無界、同步送出，UI 端有事件才喚醒）。
+pub type EventTx = UnboundedSender<Event>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -121,7 +124,7 @@ pub fn parse_model_dir(stdout: &str) -> Option<String> {
 }
 
 /// 在背景執行緒啟動引擎；輸出逐行送進 `tx`，結束時送出 `Event::Done`。
-pub fn run(engine: &Path, kind: Kind, args: &[&str], tx: Sender<Event>) {
+pub fn run(engine: &Path, kind: Kind, args: &[&str], tx: EventTx) {
     let python = engine.join(".venv/bin/python");
     let script = engine.join("transcribe.py");
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
@@ -140,8 +143,8 @@ pub fn run(engine: &Path, kind: Kind, args: &[&str], tx: Sender<Event>) {
         let mut child = match spawned {
             Ok(child) => child,
             Err(err) => {
-                let _ = tx.send(Event::Line(format!("無法啟動引擎 {}：{err}", python.display())));
-                let _ = tx.send(Event::Done { kind, ok: false, stdout: String::new() });
+                let _ = tx.unbounded_send(Event::Line(format!("無法啟動引擎 {}：{err}", python.display())));
+                let _ = tx.unbounded_send(Event::Done { kind, ok: false, stdout: String::new() });
                 return;
             }
         };
@@ -152,7 +155,7 @@ pub fn run(engine: &Path, kind: Kind, args: &[&str], tx: Sender<Event>) {
             if let Some(stderr) = stderr {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                     if echo {
-                        let _ = tx_err.send(Event::Line(line));
+                        let _ = tx_err.unbounded_send(Event::Line(line));
                     }
                 }
             }
@@ -164,13 +167,13 @@ pub fn run(engine: &Path, kind: Kind, args: &[&str], tx: Sender<Event>) {
                 collected.push_str(&line);
                 collected.push('\n');
                 if echo {
-                    let _ = tx.send(Event::Line(line));
+                    let _ = tx.unbounded_send(Event::Line(line));
                 }
             }
         }
         let _ = stderr_thread.join();
         let ok = child.wait().map(|status| status.success()).unwrap_or(false);
-        let _ = tx.send(Event::Done { kind, ok, stdout: collected });
+        let _ = tx.unbounded_send(Event::Done { kind, ok, stdout: collected });
     });
 }
 
@@ -267,6 +270,63 @@ mod tests {
             args,
             ["--model-dir", "/Volumes/SSD/models", "--move-existing-models", "--check-models"]
         );
+    }
+
+    /// 建立假的引擎目錄：`.venv/bin/python` 是一支 shell 腳本，行為由 `body` 決定。
+    fn fake_engine(name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gpui-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join(".venv/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let py = bin.join("python");
+        std::fs::write(&py, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    /// 執行引擎並等到 `Event::Done`，回傳 (是否成功, stdout)。
+    fn run_and_wait(engine: &Path) -> (bool, String) {
+        use futures::StreamExt;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        run(engine, Kind::Deps, &["--check-deps"], tx);
+        futures::executor::block_on(async {
+            while let Some(event) = rx.next().await {
+                if let Event::Done { ok, stdout, .. } = event {
+                    return (ok, stdout);
+                }
+            }
+            panic!("engine::run 沒有送出 Done");
+        })
+    }
+
+    #[test]
+    fn run_reports_success_and_stdout() {
+        let dir = fake_engine("ok", r#"echo "[OK] Apple MLX 運算框架: 已安裝（v0.32.2）""#);
+        let (ok, stdout) = run_and_wait(&dir);
+        assert!(ok);
+        assert_eq!(parse_status(&stdout).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_reports_failure_on_nonzero_exit() {
+        let dir = fake_engine("fail", "echo partial; exit 3");
+        let (ok, stdout) = run_and_wait(&dir);
+        assert!(!ok);
+        assert_eq!(stdout.trim(), "partial");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_reports_failure_when_python_is_missing() {
+        let dir = std::env::temp_dir().join(format!("gpui-engine-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ok, stdout) = run_and_wait(&dir);
+        assert!(!ok);
+        assert!(stdout.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

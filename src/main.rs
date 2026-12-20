@@ -1,12 +1,11 @@
 //! Taiwan Subtitle 轉錄工具的 gpui-kit 版 GUI。
 //!
-//! 轉錄引擎仍是 `taiwan-subtitle-gui/transcribe.py`（MLX 只能從 Python 呼叫），
+//! 轉錄引擎仍是 `engine/transcribe.py`（MLX 只能從 Python 呼叫），
 //! 這裡只負責介面：檢查／安裝套件、檢查／下載模型、選檔並轉錄，顯示進度與結果。
 
 mod engine;
 
-use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
+use futures::{StreamExt, channel::mpsc};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -14,16 +13,16 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{ActiveTheme, Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::{
-    AppContext as _, Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Task, TaskExt as _, Window,
-    WindowBounds, WindowOptions, Bounds, div, px, size,
+    AnyElement, AppContext as _, Bounds, Context, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    TaskExt as _, Window, WindowBounds, WindowOptions, div, px, size,
 };
 
-use engine::{Event, Kind, Progress as Step, Row};
+use engine::{Event, EventTx, Kind, Progress as Step, Row};
 
 const LOG_LIMIT: usize = 500;
-/// 引擎無法執行時狀態列的文字（見 `status_or_failure`）。
-const ENGINE_FAILED: &str = "引擎無法執行";
+/// 引擎無法執行時在頂部橫幅顯示的解法。
+const ENGINE_HELP: &str = "引擎無法執行。請雙擊「啟動.command」重新檢查環境；仍失敗請看下方「記錄」。";
 
 /// 進度條的畫面狀態：`fraction` 為 None 時顯示不確定的滑動動畫。
 #[derive(Clone, Debug, PartialEq)]
@@ -32,12 +31,43 @@ struct ProgressView {
     label: String,
 }
 
+/// 「環境」區一個檢查項目（系統套件或 AI 模型）的狀態。
+#[derive(Clone, Debug, PartialEq)]
+enum Status {
+    /// 啟動後還沒有結果。
+    Checking,
+    /// 引擎本身無法執行，沒有任何逐項結果。
+    EngineFailed,
+    /// 引擎回報的逐項結果（至少一項）。
+    Rows(Vec<Row>),
+}
+
+impl Status {
+    /// 由引擎輸出建立狀態；沒有任何結果時視為引擎無法執行。
+    fn from_output(stdout: &str) -> Self {
+        let rows = engine::parse_status(stdout);
+        if rows.is_empty() { Status::EngineFailed } else { Status::Rows(rows) }
+    }
+
+    fn ready(&self) -> bool {
+        matches!(self, Status::Rows(rows) if all_ok(rows))
+    }
+
+    /// 逐項結果；其他狀態沒有可列出的項目。
+    fn rows(&self) -> &[Row] {
+        match self {
+            Status::Rows(rows) => rows,
+            _ => &[],
+        }
+    }
+}
+
 pub struct App {
     engine: std::path::PathBuf,
-    deps: Vec<Row>,
-    models: Vec<Row>,
+    deps: Status,
+    models: Status,
     model_dir: Option<String>,
-    log: Vec<String>,
+    log: Vec<SharedString>,
     busy: bool,
     progress: Option<ProgressView>,
     result: Option<String>,
@@ -48,20 +78,19 @@ pub struct App {
     deps_open: bool,
     models_open: bool,
     log_open: bool,
-    tx: Sender<Event>,
+    tx: EventTx,
     _poll: Task<()>,
 }
 
 impl App {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let (tx, rx) = mpsc::channel::<Event>();
-        // 背景執行緒把子行程的輸出丟進 channel，這裡每 80ms 批次回到 UI 執行緒。
+        let (tx, mut rx) = mpsc::unbounded::<Event>();
+        // 子行程的輸出經 channel 送回；沒有事件時不喚醒，同一批到達的事件合併成一次更新。
         let poll = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(80)).await;
-                let events: Vec<Event> = rx.try_iter().collect();
-                if events.is_empty() {
-                    continue;
+            while let Some(first) = rx.next().await {
+                let mut events = vec![first];
+                while let Ok(event) = rx.try_recv() {
+                    events.push(event);
                 }
                 if this.update(cx, |app, cx| app.apply(events, cx)).is_err() {
                     break; // 視窗已關閉
@@ -70,17 +99,17 @@ impl App {
         });
 
         let engine = engine::engine_dir();
-        let mut log = vec![format!("引擎目錄：{}", engine.display())];
+        let mut log = vec![SharedString::from(format!("引擎目錄：{}", engine.display()))];
         let problem = engine::check_engine(&engine);
         if let Some(text) = &problem {
-            log.push(text.clone());
+            log.push(text.clone().into());
         }
         let mut app = Self {
             log,
             problem,
             engine,
-            deps: Vec::new(),
-            models: Vec::new(),
+            deps: Status::Checking,
+            models: Status::Checking,
             model_dir: None,
             busy: false,
             progress: None,
@@ -101,16 +130,8 @@ impl App {
         engine::run(&self.engine, Kind::Models, &["--check-models"], self.tx.clone());
     }
 
-    fn deps_ready(&self) -> bool {
-        all_ok(&self.deps)
-    }
-
-    fn models_ready(&self) -> bool {
-        all_ok(&self.models)
-    }
-
     fn push_log(&mut self, line: String) {
-        push_bounded(&mut self.log, line, LOG_LIMIT);
+        push_bounded(&mut self.log, line.into(), LOG_LIMIT);
     }
 
     fn start_task(&mut self, kind: Kind, args: &[&str]) {
@@ -138,7 +159,7 @@ impl App {
         // 選檔對話框會阻塞，放到背景執行緒；結果以 Event::Picked 回來。
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Event::Picked(engine::pick_media()));
+            let _ = tx.unbounded_send(Event::Picked(engine::pick_media()));
         });
     }
 
@@ -148,11 +169,18 @@ impl App {
         }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Event::PickedFolder(engine::pick_folder()));
+            let _ = tx.unbounded_send(Event::PickedFolder(engine::pick_folder()));
         });
     }
 
-    /// 任務結束：成功寫一行「完成」，失敗寫記錄並在頂部給出原因與解法。
+    /// 引擎能找到檔案卻無法執行時，在頂部橫幅說明（不覆蓋更具體的問題）。
+    fn note_engine_failure(&mut self) {
+        if self.deps == Status::EngineFailed || self.models == Status::EngineFailed {
+            self.problem.get_or_insert_with(|| ENGINE_HELP.into());
+        }
+    }
+
+    /// 任務結束：成功寫一行訊息，失敗寫記錄並在頂部給出原因與解法。
     fn finish_task(&mut self, kind: Kind, ok: bool, success_text: &str) {
         if ok {
             self.push_log(success_text.into());
@@ -172,14 +200,13 @@ impl App {
                     }
                     self.push_log(line);
                 }
-                Event::PickedFolder(None) => {}
+                Event::PickedFolder(None) | Event::Picked(None) => {}
                 Event::PickedFolder(Some(path)) => {
                     self.push_log(format!("\n--- 更改模型存放位置：{path} ---"));
                     let args = engine::set_model_dir_args(&path);
                     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                     self.start_task(Kind::SetModelDir, &refs);
                 }
-                Event::Picked(None) => {}
                 Event::Picked(Some(path)) => {
                     self.push_log(format!("\n--- 開始轉錄：{path} ---"));
                     self.result = None;
@@ -191,14 +218,18 @@ impl App {
                     self.start_task(Kind::Transcribe, &[path.as_str(), "--verbose"]);
                 }
                 Event::Done { kind, ok, stdout } => match kind {
-                    Kind::Deps => self.deps = status_or_failure(&stdout, ok),
+                    Kind::Deps => {
+                        self.deps = Status::from_output(&stdout);
+                        self.note_engine_failure();
+                    }
                     Kind::Models => {
-                        self.models = status_or_failure(&stdout, ok);
+                        self.models = Status::from_output(&stdout);
                         self.model_dir = engine::parse_model_dir(&stdout);
+                        self.note_engine_failure();
                     }
                     Kind::SetModelDir => {
                         self.busy = false;
-                        self.models = engine::parse_status(&stdout);
+                        self.models = Status::from_output(&stdout);
                         self.model_dir = engine::parse_model_dir(&stdout);
                         self.finish_task(kind, ok, "模型存放位置已更新。");
                     }
@@ -234,26 +265,13 @@ fn all_ok(rows: &[Row]) -> bool {
     !rows.is_empty() && rows.iter().all(|r| r.ok)
 }
 
-/// 追加一行；超過上限時從最舊的開始丟掉。
-fn push_bounded(log: &mut Vec<String>, line: String, limit: usize) {
-    log.push(line);
+/// 追加一項；超過上限時從最舊的開始丟掉。
+fn push_bounded<T>(log: &mut Vec<T>, item: T, limit: usize) {
+    log.push(item);
     if log.len() > limit {
         let excess = log.len() - limit;
         log.drain(..excess);
     }
-}
-
-/// 引擎無法執行（沒有任何輸出）時，狀態區給一列明確的說明，而不是一直顯示「檢查中…」。
-fn status_or_failure(stdout: &str, ok: bool) -> Vec<Row> {
-    let rows = engine::parse_status(stdout);
-    if rows.is_empty() && !ok {
-        return vec![Row {
-            ok: false,
-            text: ENGINE_FAILED.into(),
-            hint: Some("雙擊「啟動.command」重新檢查環境；仍失敗請看下方「記錄」。".into()),
-        }];
-    }
-    rows
 }
 
 /// 各任務失敗時最常見的原因與解法，顯示在頂部橫幅。
@@ -264,6 +282,15 @@ fn failure_message(kind: Kind) -> &'static str {
         Kind::SetModelDir => "無法更改模型位置。若目標資料夾已有模型，請改選空資料夾。詳細錯誤請看下方「記錄」。",
         Kind::Transcribe => "轉錄失敗。常見原因：ffmpeg 未安裝（請在終端機執行 brew install ffmpeg）、檔案損毀或格式不支援。詳細錯誤請看下方「記錄」。",
         Kind::Deps | Kind::Models => "檢查失敗。詳細錯誤請看下方「記錄」。",
+    }
+}
+
+/// 模型存放位置的文字：已知路徑 → 路徑；還在檢查 → 檢查中；引擎無法執行 → 無法取得。
+fn location_label(model_dir: Option<&str>, models: &Status) -> String {
+    match (model_dir, models) {
+        (Some(dir), _) => dir.to_string(),
+        (None, Status::Checking) => "檢查中…".into(),
+        (None, _) => "無法取得".into(),
     }
 }
 
@@ -286,20 +313,48 @@ fn progress_view(step: Step) -> ProgressView {
     }
 }
 
+/// 摘要列的語氣：決定圖示與顏色。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tone {
+    Muted,
+    Good,
+    Bad,
+}
+
+/// 「環境」區一個項目的摘要：圖示、語氣與文字。
+fn section_state(status: &Status) -> (IconName, Tone, String) {
+    match status {
+        Status::Checking => (IconName::LoaderCircle, Tone::Muted, "檢查中…".into()),
+        Status::EngineFailed => (IconName::CircleX, Tone::Bad, "無法檢查，請看上方提示".into()),
+        Status::Rows(rows) => {
+            let ok = rows.iter().filter(|r| r.ok).count();
+            if all_ok(rows) {
+                (IconName::CircleCheck, Tone::Good, format!("全部就緒（{ok}/{}）", rows.len()))
+            } else {
+                (IconName::CircleX, Tone::Bad, format!("缺少 {} 項", rows.len() - ok))
+            }
+        }
+    }
+}
+
+fn tone_color(tone: Tone, cx: &Context<App>) -> Hsla {
+    match tone {
+        Tone::Muted => cx.theme().muted_foreground,
+        Tone::Good => cx.theme().primary,
+        Tone::Bad => cx.theme().danger,
+    }
+}
+
 /// 單列狀態：圖示（形狀區分，不只靠顏色）、名稱、靠右的次要資訊；缺少時下方附上解法。
 fn status_row(row: &Row, cx: &Context<App>) -> impl IntoElement {
     let (name, detail) = row.text.split_once(": ").unwrap_or((row.text.as_str(), ""));
-    let (icon, color) = if row.ok {
-        (IconName::CircleCheck, cx.theme().primary)
-    } else {
-        (IconName::CircleX, cx.theme().danger)
-    };
+    let (icon, tone) = if row.ok { (IconName::CircleCheck, Tone::Good) } else { (IconName::CircleX, Tone::Bad) };
     let line = div()
         .flex()
         .flex_row()
         .items_center()
         .gap_2()
-        .child(Icon::new(icon).small().text_color(color))
+        .child(Icon::new(icon).small().text_color(tone_color(tone, cx)))
         .child(div().flex_1().min_w_0().text_sm().child(name.to_string()))
         .child(
             div()
@@ -349,10 +404,29 @@ fn summary_row(
         .child(actions)
 }
 
+/// 「環境」區一個項目的摘要列（系統套件、AI 模型共用）。
+fn section_summary(title: &'static str, status: &Status, actions: impl IntoElement, cx: &Context<App>) -> AnyElement {
+    let (icon, tone, detail) = section_state(status);
+    summary_row(icon, tone_color(tone, cx), title, detail, actions, cx).into_any_element()
+}
+
+/// 展開／收起詳情的按鈕；`flag` 指向 App 裡對應的展開狀態。
+fn details_toggle(cx: &Context<App>, id: &'static str, open: bool, flag: fn(&mut App) -> &mut bool) -> impl IntoElement {
+    Button::new(id)
+        .small()
+        .ghost()
+        .label(if open { "隱藏詳情" } else { "顯示詳情" })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let open = flag(this);
+            *open = !*open;
+            cx.notify();
+        }))
+}
+
 impl Render for App {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let deps_ready = self.deps_ready();
-        let models_ready = self.models_ready();
+        let deps_ready = self.deps.ready();
+        let models_ready = self.models.ready();
         let can_transcribe = deps_ready && models_ready && !self.busy;
         let busy = self.busy;
 
@@ -440,14 +514,12 @@ impl Render for App {
             .children(result);
 
         // ── 環境：預設只給結論，缺東西才露出安裝或下載 ──
-        let deps_total = self.deps.len();
-        let deps_ok = self.deps.iter().filter(|r| r.ok).count();
         let deps_actions = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .children((!deps_ready && deps_total > 0).then(|| {
+            .children((!deps_ready && matches!(self.deps, Status::Rows(_))).then(|| {
                 Button::new("install")
                     .small()
                     .outline()
@@ -455,28 +527,9 @@ impl Render for App {
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, _| this.start_install()))
             }))
-            .child(
-                Button::new("deps-toggle")
-                    .small()
-                    .ghost()
-                    .label(if self.deps_open { "隱藏詳情" } else { "顯示詳情" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.deps_open = !this.deps_open;
-                        cx.notify();
-                    })),
-            );
-        let deps_summary = if deps_total == 0 {
-            summary_row(IconName::LoaderCircle, cx.theme().muted_foreground, "系統套件", "檢查中…".into(), deps_actions, cx).into_any_element()
-        } else if self.deps.iter().any(|r| r.text == ENGINE_FAILED) {
-            summary_row(IconName::CircleX, cx.theme().danger, "系統套件", "無法檢查，請看上方提示".into(), deps_actions, cx).into_any_element()
-        } else if deps_ready {
-            summary_row(IconName::CircleCheck, cx.theme().primary, "系統套件", format!("全部就緒（{deps_ok}/{deps_total}）"), deps_actions, cx).into_any_element()
-        } else {
-            summary_row(IconName::CircleX, cx.theme().danger, "系統套件", format!("缺少 {} 項", deps_total - deps_ok), deps_actions, cx).into_any_element()
-        };
+            .child(details_toggle(cx, "deps-toggle", self.deps_open, |app| &mut app.deps_open));
+        let deps_summary = section_summary("系統套件", &self.deps, deps_actions, cx);
 
-        let models_total = self.models.len();
-        let models_ok = self.models.iter().filter(|r| r.ok).count();
         let models_actions = div()
             .flex()
             .flex_row()
@@ -490,7 +543,7 @@ impl Render for App {
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, _| this.start_pick_model_dir())),
             )
-            .children((!models_ready && models_total > 0).then(|| {
+            .children((!models_ready && matches!(self.models, Status::Rows(_))).then(|| {
                 Button::new("download")
                     .small()
                     .outline()
@@ -498,25 +551,8 @@ impl Render for App {
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, _| this.start_download()))
             }))
-            .child(
-                Button::new("models-toggle")
-                    .small()
-                    .ghost()
-                    .label(if self.models_open { "隱藏詳情" } else { "顯示詳情" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.models_open = !this.models_open;
-                        cx.notify();
-                    })),
-            );
-        let models_summary = if models_total == 0 {
-            summary_row(IconName::LoaderCircle, cx.theme().muted_foreground, "AI 語音模型", "檢查中…".into(), models_actions, cx).into_any_element()
-        } else if self.models.iter().any(|r| r.text == ENGINE_FAILED) {
-            summary_row(IconName::CircleX, cx.theme().danger, "AI 語音模型", "無法檢查，請看上方提示".into(), models_actions, cx).into_any_element()
-        } else if models_ready {
-            summary_row(IconName::CircleCheck, cx.theme().primary, "AI 語音模型", format!("已備妥（{models_ok}/{models_total}）"), models_actions, cx).into_any_element()
-        } else {
-            summary_row(IconName::CircleX, cx.theme().danger, "AI 語音模型", "尚未備妥".into(), models_actions, cx).into_any_element()
-        };
+            .child(details_toggle(cx, "models-toggle", self.models_open, |app| &mut app.models_open));
+        let models_summary = section_summary("AI 語音模型", &self.models, models_actions, cx);
 
         // 詳情只在展開時出現；縮排表示它從屬於上方那一列。
         let deps_details = self.deps_open.then(|| {
@@ -524,14 +560,14 @@ impl Render for App {
                 .flex()
                 .flex_col()
                 .pl_6()
-                .children(self.deps.iter().map(|row| status_row(row, cx)))
+                .children(self.deps.rows().iter().map(|row| status_row(row, cx)))
         });
         let models_details = self.models_open.then(|| {
             div()
                 .flex()
                 .flex_col()
                 .pl_6()
-                .children(self.models.iter().map(|row| status_row(row, cx)))
+                .children(self.models.rows().iter().map(|row| status_row(row, cx)))
         });
 
         // 模型存放位置常駐顯示，方便確認下載會存到哪裡。
@@ -539,10 +575,7 @@ impl Render for App {
             .pl_6()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .child(format!(
-                "存放位置：{}",
-                self.model_dir.as_deref().unwrap_or("檢查中…")
-            ));
+            .child(format!("存放位置：{}", location_label(self.model_dir.as_deref(), &self.models)));
 
         let environment = div()
             .flex()
@@ -666,5 +699,30 @@ mod tests {
 
         assert_eq!(progress_view(Step::Loading).fraction, None);
         assert_eq!(progress_view(Step::LastChunk).fraction, None);
+    }
+
+    #[test]
+    fn empty_engine_output_is_engine_failure_not_checking_forever() {
+        assert_eq!(Status::from_output(""), Status::EngineFailed);
+        assert!(matches!(Status::from_output("[OK] a: b\n"), Status::Rows(_)));
+        assert!(!Status::Checking.ready());
+        assert!(!Status::EngineFailed.ready());
+    }
+
+    #[test]
+    fn section_state_describes_each_status() {
+        assert_eq!(section_state(&Status::Checking).1, Tone::Muted);
+        assert_eq!(section_state(&Status::EngineFailed).1, Tone::Bad);
+        let (_, tone, detail) = section_state(&Status::Rows(vec![row(true), row(true)]));
+        assert_eq!((tone, detail.as_str()), (Tone::Good, "全部就緒（2/2）"));
+        let (_, tone, detail) = section_state(&Status::Rows(vec![row(true), row(false)]));
+        assert_eq!((tone, detail.as_str()), (Tone::Bad, "缺少 1 項"));
+    }
+
+    #[test]
+    fn location_never_stays_on_checking_after_engine_failure() {
+        assert_eq!(location_label(None, &Status::Checking), "檢查中…");
+        assert_eq!(location_label(None, &Status::EngineFailed), "無法取得");
+        assert_eq!(location_label(Some("/x"), &Status::EngineFailed), "/x");
     }
 }
