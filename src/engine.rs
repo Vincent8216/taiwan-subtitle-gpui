@@ -12,12 +12,14 @@ pub enum Kind {
     Models,
     Install,
     Download,
+    SetModelDir,
     Transcribe,
 }
 
 pub enum Event {
     Line(String),
     Picked(Option<String>),
+    PickedFolder(Option<String>),
     Done {
         kind: Kind,
         ok: bool,
@@ -29,97 +31,18 @@ pub enum Event {
 pub struct Row {
     pub ok: bool,
     pub text: String,
+    /// 缺少時引擎給的解法，例如 `brew install ffmpeg`。
+    pub hint: Option<String>,
 }
 
-/// 引擎目錄順序：環境變數 `TAIWAN_SUBTITLE_ENGINE` → 打包版（App Support）→ 專案內 `engine/`。
+/// 引擎目錄：環境變數 `TAIWAN_SUBTITLE_ENGINE` 優先，否則是本專案內的 `engine/`。
 pub fn engine_dir() -> PathBuf {
-    resolve_engine_dir(
-        std::env::var_os("TAIWAN_SUBTITLE_ENGINE"),
-        is_bundled(),
-        // 編譯時期的路徑：`cargo run` 時指向本專案所在的位置。
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        std::env::var_os("HOME").map(PathBuf::from),
-    )
+    // 編譯時期的路徑：`cargo run` 時指向本專案所在的位置。
+    engine_dir_from(std::env::var_os("TAIWAN_SUBTITLE_ENGINE"), Path::new(env!("CARGO_MANIFEST_DIR")))
 }
 
-fn resolve_engine_dir(
-    env_override: Option<OsString>,
-    bundled: bool,
-    project: &Path,
-    home: Option<PathBuf>,
-) -> PathBuf {
-    if let Some(dir) = env_override {
-        return PathBuf::from(dir);
-    }
-    if bundled {
-        // 打包版的 .app 唯讀且會被替換，可寫入的引擎與模型放在使用者資料夾。
-        // 用獨立的資料夾名稱，不與 GUI 版（TaiwanSubtitle）的設定與模型混在一起。
-        let home = home.unwrap_or_else(|| PathBuf::from("."));
-        return home.join("Library/Application Support/TaiwanSubtitle-gpui/engine");
-    }
-    project.join("engine")
-}
-
-/// 是否從 .app 套件內執行（`…/X.app/Contents/MacOS/<執行檔>`）。
-pub fn is_bundled() -> bool {
-    bundled_engine_source().is_some()
-}
-
-/// .app 內隨附的引擎檔目錄（`Contents/Resources/engine`）。
-fn bundled_engine_source() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let contents = exe.parent()?.parent()?;
-    let is_app = contents.parent()?.extension().is_some_and(|ext| ext == "app");
-    let src = contents.join("Resources/engine");
-    (is_app && src.is_dir()).then_some(src)
-}
-
-/// 打包版啟動時準備可寫入的引擎目錄：同步引擎檔、必要時建立 `.venv`。回傳要顯示在記錄區的訊息。
-pub fn prepare_bundled_engine(engine: &Path) -> Vec<String> {
-    let Some(src) = bundled_engine_source() else {
-        return Vec::new();
-    };
-    let mut messages = Vec::new();
-    if let Err(err) = sync_engine_files(&src, engine) {
-        messages.push(format!("無法同步引擎檔到 {}：{err}", engine.display()));
-        return messages;
-    }
-    if engine.join(".venv/bin/python").is_file() {
-        return messages;
-    }
-    match find_system_python() {
-        Some(python) => {
-            let status = Command::new(&python).args(["-m", "venv"]).arg(engine.join(".venv")).status();
-            match status {
-                Ok(s) if s.success() => messages.push(format!("已建立虛擬環境（{}）。", python.display())),
-                _ => messages.push(format!("建立虛擬環境失敗（使用 {}）。", python.display())),
-            }
-        }
-        None => messages.push(
-            "找不到 Python 3.13。請先執行 brew install python@3.13，再重新開啟本程式。".into(),
-        ),
-    }
-    messages
-}
-
-/// 把 `src` 的引擎檔複製到 `dst`；內容相同的檔案不覆蓋。
-pub fn sync_engine_files(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for name in ["transcribe.py", "requirements.lock"] {
-        let from = std::fs::read(src.join(name))?;
-        if std::fs::read(dst.join(name)).ok().as_deref() != Some(from.as_slice()) {
-            std::fs::write(dst.join(name), from)?;
-        }
-    }
-    Ok(())
-}
-
-/// 系統上的 Python 3.13（Homebrew 的 Apple Silicon / Intel 路徑）。
-fn find_system_python() -> Option<PathBuf> {
-    ["/opt/homebrew/bin/python3.13", "/usr/local/bin/python3.13"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
+fn engine_dir_from(env_override: Option<OsString>, project: &Path) -> PathBuf {
+    env_override.map(PathBuf::from).unwrap_or_else(|| project.join("engine"))
 }
 
 /// 引擎目錄缺少必要檔案時，回傳要顯示給使用者的說明；正常時回傳 None。
@@ -133,27 +56,29 @@ pub fn check_engine(engine: &Path) -> Option<String> {
     }
     (!missing.is_empty()).then(|| {
         format!(
-            "找不到引擎檔案（{}）：{}。請依 README 建立 engine/.venv，或設定環境變數 TAIWAN_SUBTITLE_ENGINE。",
+            "找不到引擎檔案（{}）：{}。請關閉本視窗，改雙擊「啟動.command」，它會自動建立環境（說明見 README）。",
             engine.display(),
             missing.join("、")
         )
     })
 }
 
-/// 解析 `--check-deps` / `--check-models` 的輸出，只取 `[OK]` / `[MISSING]` 行。
+/// 解析 `--check-deps` / `--check-models` 的輸出：`[OK]` / `[MISSING]` 行，以及緊接在 MISSING 後面的 `->` 解法。
 pub fn parse_status(stdout: &str) -> Vec<Row> {
-    stdout
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("[OK] ") {
-                Some(Row { ok: true, text: rest.to_string() })
-            } else {
-                line.strip_prefix("[MISSING] ")
-                    .map(|rest| Row { ok: false, text: rest.to_string() })
-            }
-        })
-        .collect()
+    let mut rows: Vec<Row> = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("[OK] ") {
+            rows.push(Row { ok: true, text: rest.to_string(), hint: None });
+        } else if let Some(rest) = line.strip_prefix("[MISSING] ") {
+            rows.push(Row { ok: false, text: rest.to_string(), hint: None });
+        } else if let (Some(hint), Some(row)) =
+            (line.strip_prefix("->"), rows.last_mut().filter(|r| !r.ok))
+        {
+            row.hint = Some(hint.trim().to_string());
+        }
+    }
+    rows
 }
 
 /// 引擎 `--verbose` 轉錄時輸出的進度事件。
@@ -258,15 +183,29 @@ pub fn open_containing_folder(file: &str) {
 
 /// 用 AppleScript 開啟原生選檔對話框；取消時回傳 None。
 pub fn pick_media() -> Option<String> {
-    let output = Command::new("osascript")
-        .args(["-e", "POSIX path of (choose file)"])
-        .output()
-        .ok()?;
+    osascript_path("POSIX path of (choose file)")
+}
+
+/// 用 AppleScript 開啟原生選資料夾對話框；取消時回傳 None。
+pub fn pick_folder() -> Option<String> {
+    osascript_path(r#"POSIX path of (choose folder with prompt "選擇 AI 模型的存放位置")"#)
+}
+
+fn osascript_path(script: &str) -> Option<String> {
+    let output = Command::new("osascript").args(["-e", script]).output().ok()?;
     if !output.status.success() {
         return None;
     }
     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!path.is_empty()).then_some(path)
+}
+
+/// 更改模型存放位置：寫入引擎設定、搬移既有快取，並回傳最新的模型狀態（`--check-models` 輸出）。
+pub fn set_model_dir_args(path: &str) -> Vec<String> {
+    ["--model-dir", path, "--move-existing-models", "--check-models"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 #[cfg(test)]
@@ -285,6 +224,8 @@ mod tests {
         assert_eq!(rows[0].text, "Apple MLX 運算框架: 已安裝（v0.32.2）");
         assert!(!rows[1].ok);
         assert_eq!(rows[1].text, "音訊/影片轉檔工具 (ffmpeg): 尚未安裝");
+        assert_eq!(rows[1].hint.as_deref(), Some("brew install ffmpeg"));
+        assert_eq!(rows[0].hint, None);
     }
 
     #[test]
@@ -302,36 +243,13 @@ mod tests {
     }
 
     #[test]
-    fn engine_dir_order_env_then_bundle_then_project() {
+    fn engine_dir_prefers_env_override() {
         let project = Path::new("/work/gpui");
-        let home = Some(PathBuf::from("/Users/x"));
         assert_eq!(
-            resolve_engine_dir(Some("/custom".into()), true, project, home.clone()),
+            engine_dir_from(Some("/custom".into()), project),
             PathBuf::from("/custom")
         );
-        assert_eq!(
-            resolve_engine_dir(None, true, project, home),
-            PathBuf::from("/Users/x/Library/Application Support/TaiwanSubtitle-gpui/engine")
-        );
-        assert_eq!(resolve_engine_dir(None, false, project, None), PathBuf::from("/work/gpui/engine"));
-    }
-
-    #[test]
-    fn sync_copies_changed_files_only() {
-        let base = std::env::temp_dir().join(format!("gpui-sync-test-{}", std::process::id()));
-        let (src, dst) = (base.join("src"), base.join("dst"));
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("transcribe.py"), "v1").unwrap();
-        std::fs::write(src.join("requirements.lock"), "pkg==1").unwrap();
-
-        sync_engine_files(&src, &dst).unwrap();
-        assert_eq!(std::fs::read_to_string(dst.join("transcribe.py")).unwrap(), "v1");
-
-        std::fs::write(src.join("transcribe.py"), "v2").unwrap();
-        sync_engine_files(&src, &dst).unwrap();
-        assert_eq!(std::fs::read_to_string(dst.join("transcribe.py")).unwrap(), "v2");
-        assert_eq!(std::fs::read_to_string(dst.join("requirements.lock")).unwrap(), "pkg==1");
-        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(engine_dir_from(None, project), PathBuf::from("/work/gpui/engine"));
     }
 
     #[test]
@@ -339,7 +257,16 @@ mod tests {
         let msg = check_engine(Path::new("/definitely/not/here")).expect("should report");
         assert!(msg.contains("transcribe.py"));
         assert!(msg.contains(".venv/bin/python"));
-        assert!(msg.contains("TAIWAN_SUBTITLE_ENGINE"));
+        assert!(msg.contains("啟動.command"));
+    }
+
+    #[test]
+    fn set_model_dir_args_move_then_report_status() {
+        let args = set_model_dir_args("/Volumes/SSD/models");
+        assert_eq!(
+            args,
+            ["--model-dir", "/Volumes/SSD/models", "--move-existing-models", "--check-models"]
+        );
     }
 
     #[test]
