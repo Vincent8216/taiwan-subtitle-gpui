@@ -31,17 +31,95 @@ pub struct Row {
     pub text: String,
 }
 
-/// 引擎目錄：環境變數 `TAIWAN_SUBTITLE_ENGINE` 優先，否則是本專案內的 `engine/`。
+/// 引擎目錄順序：環境變數 `TAIWAN_SUBTITLE_ENGINE` → 打包版（App Support）→ 專案內 `engine/`。
 pub fn engine_dir() -> PathBuf {
-    // 編譯時期的路徑：`cargo run` 時指向本專案所在的位置。
-    resolve_engine_dir(std::env::var_os("TAIWAN_SUBTITLE_ENGINE"), Path::new(env!("CARGO_MANIFEST_DIR")))
+    resolve_engine_dir(
+        std::env::var_os("TAIWAN_SUBTITLE_ENGINE"),
+        is_bundled(),
+        // 編譯時期的路徑：`cargo run` 時指向本專案所在的位置。
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
 }
 
-fn resolve_engine_dir(env_override: Option<OsString>, project: &Path) -> PathBuf {
-    match env_override {
-        Some(dir) => PathBuf::from(dir),
-        None => project.join("engine"),
+fn resolve_engine_dir(
+    env_override: Option<OsString>,
+    bundled: bool,
+    project: &Path,
+    home: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(dir) = env_override {
+        return PathBuf::from(dir);
     }
+    if bundled {
+        // 打包版的 .app 唯讀且會被替換，可寫入的引擎與模型放在使用者資料夾。
+        // 用獨立的資料夾名稱，不與 GUI 版（TaiwanSubtitle）的設定與模型混在一起。
+        let home = home.unwrap_or_else(|| PathBuf::from("."));
+        return home.join("Library/Application Support/TaiwanSubtitle-gpui/engine");
+    }
+    project.join("engine")
+}
+
+/// 是否從 .app 套件內執行（`…/X.app/Contents/MacOS/<執行檔>`）。
+pub fn is_bundled() -> bool {
+    bundled_engine_source().is_some()
+}
+
+/// .app 內隨附的引擎檔目錄（`Contents/Resources/engine`）。
+fn bundled_engine_source() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let contents = exe.parent()?.parent()?;
+    let is_app = contents.parent()?.extension().is_some_and(|ext| ext == "app");
+    let src = contents.join("Resources/engine");
+    (is_app && src.is_dir()).then_some(src)
+}
+
+/// 打包版啟動時準備可寫入的引擎目錄：同步引擎檔、必要時建立 `.venv`。回傳要顯示在記錄區的訊息。
+pub fn prepare_bundled_engine(engine: &Path) -> Vec<String> {
+    let Some(src) = bundled_engine_source() else {
+        return Vec::new();
+    };
+    let mut messages = Vec::new();
+    if let Err(err) = sync_engine_files(&src, engine) {
+        messages.push(format!("無法同步引擎檔到 {}：{err}", engine.display()));
+        return messages;
+    }
+    if engine.join(".venv/bin/python").is_file() {
+        return messages;
+    }
+    match find_system_python() {
+        Some(python) => {
+            let status = Command::new(&python).args(["-m", "venv"]).arg(engine.join(".venv")).status();
+            match status {
+                Ok(s) if s.success() => messages.push(format!("已建立虛擬環境（{}）。", python.display())),
+                _ => messages.push(format!("建立虛擬環境失敗（使用 {}）。", python.display())),
+            }
+        }
+        None => messages.push(
+            "找不到 Python 3.13。請先執行 brew install python@3.13，再重新開啟本程式。".into(),
+        ),
+    }
+    messages
+}
+
+/// 把 `src` 的引擎檔複製到 `dst`；內容相同的檔案不覆蓋。
+pub fn sync_engine_files(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for name in ["transcribe.py", "requirements.lock"] {
+        let from = std::fs::read(src.join(name))?;
+        if std::fs::read(dst.join(name)).ok().as_deref() != Some(from.as_slice()) {
+            std::fs::write(dst.join(name), from)?;
+        }
+    }
+    Ok(())
+}
+
+/// 系統上的 Python 3.13（Homebrew 的 Apple Silicon / Intel 路徑）。
+fn find_system_python() -> Option<PathBuf> {
+    ["/opt/homebrew/bin/python3.13", "/usr/local/bin/python3.13"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
 }
 
 /// 引擎目錄缺少必要檔案時，回傳要顯示給使用者的說明；正常時回傳 None。
@@ -224,13 +302,36 @@ mod tests {
     }
 
     #[test]
-    fn engine_dir_prefers_env_override() {
+    fn engine_dir_order_env_then_bundle_then_project() {
         let project = Path::new("/work/gpui");
+        let home = Some(PathBuf::from("/Users/x"));
         assert_eq!(
-            resolve_engine_dir(Some("/custom/engine".into()), project),
-            PathBuf::from("/custom/engine")
+            resolve_engine_dir(Some("/custom".into()), true, project, home.clone()),
+            PathBuf::from("/custom")
         );
-        assert_eq!(resolve_engine_dir(None, project), PathBuf::from("/work/gpui/engine"));
+        assert_eq!(
+            resolve_engine_dir(None, true, project, home),
+            PathBuf::from("/Users/x/Library/Application Support/TaiwanSubtitle-gpui/engine")
+        );
+        assert_eq!(resolve_engine_dir(None, false, project, None), PathBuf::from("/work/gpui/engine"));
+    }
+
+    #[test]
+    fn sync_copies_changed_files_only() {
+        let base = std::env::temp_dir().join(format!("gpui-sync-test-{}", std::process::id()));
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("transcribe.py"), "v1").unwrap();
+        std::fs::write(src.join("requirements.lock"), "pkg==1").unwrap();
+
+        sync_engine_files(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("transcribe.py")).unwrap(), "v1");
+
+        std::fs::write(src.join("transcribe.py"), "v2").unwrap();
+        sync_engine_files(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("transcribe.py")).unwrap(), "v2");
+        assert_eq!(std::fs::read_to_string(dst.join("requirements.lock")).unwrap(), "pkg==1");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

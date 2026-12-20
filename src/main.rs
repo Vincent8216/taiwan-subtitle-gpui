@@ -67,6 +67,7 @@ impl App {
 
         let engine = engine::engine_dir();
         let mut log = vec![format!("引擎目錄：{}", engine.display())];
+        log.extend(engine::prepare_bundled_engine(&engine));
         if let Some(problem) = engine::check_engine(&engine) {
             log.push(problem);
         }
