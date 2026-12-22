@@ -201,6 +201,10 @@ impl App {
                     self.push_log(line);
                 }
                 Event::PickedFolder(None) | Event::Picked(None) => {}
+                // 選檔對話框開著時別的工作可能已經開始；不能假裝轉錄已啟動。
+                Event::PickedFolder(Some(_)) | Event::Picked(Some(_)) if self.busy => {
+                    self.push_log("有其他工作進行中，完成後再試一次。".into());
+                }
                 Event::PickedFolder(Some(path)) => {
                     self.push_log(format!("\n--- 更改模型存放位置：{path} ---"));
                     let args = engine::set_model_dir_args(&path);
@@ -229,9 +233,9 @@ impl App {
                     }
                     Kind::SetModelDir => {
                         self.busy = false;
-                        self.models = Status::from_output(&stdout);
-                        self.model_dir = engine::parse_model_dir(&stdout);
                         self.finish_task(kind, ok, "模型存放位置已更新。");
+                        // 失敗時 stdout 是空的；直接解析會把模型狀態洗成「無法檢查」，改為重新檢查。
+                        self.refresh_status();
                     }
                     Kind::Install | Kind::Download => {
                         self.busy = false;
