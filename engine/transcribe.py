@@ -1886,6 +1886,7 @@ def run_transcription(
     started = time.perf_counter()
     media = probe_media(input_path)
     output_dir = Path(output_dir).expanduser().resolve() if output_dir else media.path.parent
+    output_dir.mkdir(parents=True, exist_ok=True)  # disk_usage 需要目錄已存在
 
     # Check disk space early, before consuming resources
     try:
