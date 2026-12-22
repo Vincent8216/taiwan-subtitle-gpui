@@ -33,25 +33,8 @@ from typing import Any, Iterable, Sequence
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
-# 打包成 .app 後，__file__ 會指向 bundle 內部（例如 Contents/Frameworks/）——
-# 那裡不該存放會持續變動、GB 等級的模型快取或使用者設定，而且下次重新打包
-# 就會被整個清空。frozen 執行時改用系統慣例的使用者資料目錄；一般以原始碼
-# 執行（python transcribe.py / python gui.py）時則沿用專案內的資料夾，行為不變。
-if getattr(sys, "frozen", False):
-    APP_DATA_DIR = Path.home() / "Library" / "Application Support" / "TaiwanSubtitle"
-else:
-    APP_DATA_DIR = PROJECT_DIR
-
-# 打包版的 App 本身不含 mlx / mlx-audio / numpy / soundfile / opencc /
-# huggingface-hub 這些重型套件（幾百 MB 的 Metal shader、模型程式碼）——
-# 這些跟 AI 模型一樣，改成使用者自己在「系統套件」面板按「安裝缺少的
-# Python 套件」時才下載，裝到這個資料夾，執行期用 sys.path 接上去用。
-# 一般以原始碼執行時完全不受影響（沿用目前 venv 已安裝的套件）。
-PYLIBS_DIR = APP_DATA_DIR / "pylibs"
-if getattr(sys, "frozen", False):
-    PYLIBS_DIR.mkdir(parents=True, exist_ok=True)
-    if str(PYLIBS_DIR) not in sys.path:
-        sys.path.insert(0, str(PYLIBS_DIR))
+# 模型快取與設定放在引擎目錄內（engine/models、engine/config.json，皆不進版控）。
+APP_DATA_DIR = PROJECT_DIR
 
 DEFAULT_HF_HOME = APP_DATA_DIR / "models" / "huggingface"
 TEA_ASR_MLX_MODEL = "Alkd/TEA-ASR-1.1-MLX-4bit"
@@ -278,6 +261,9 @@ def set_model_dir(
                     "請改選空資料夾，或關閉「搬移現有模型」再試一次。"
                 )
             report(f"搬移模型快取：{old_hub} -> {new_hub}", None)
+            # 目標已存在（即使是空的）時 shutil.move 會把來源放進去，變成 hub/hub。
+            if new_hub.exists():
+                new_hub.rmdir()
             shutil.move(str(old_hub), str(new_hub))
             report("搬移完成。", 1.0)
 
@@ -397,10 +383,6 @@ def check_models(model_ids: Sequence[str] = REQUIRED_MODELS) -> list[ModelStatus
     return [inspect_model(model_id) for model_id in model_ids]
 
 
-def models_ready(model_ids: Sequence[str] = REQUIRED_MODELS) -> bool:
-    return all(status.ready for status in check_models(model_ids))
-
-
 def _progress_reporter(progress: Any) -> Any:
     """Normalise the optional callback into progress(message, fraction)."""
 
@@ -495,7 +477,7 @@ def _snapshot_download_callable() -> Any:
         from huggingface_hub import snapshot_download
     except ImportError as exc:
         raise RuntimeError(
-            "缺少 huggingface-hub 套件，請先執行：pip install -r requirements.txt"
+            "缺少 huggingface-hub 套件，請先執行：pip install -r requirements.lock"
         ) from exc
     return snapshot_download
 
@@ -561,7 +543,7 @@ def download_models(
 def _missing_models_error(missing: Sequence[ModelStatus]) -> RuntimeError:
     detail = "、".join(f"{status.label}（{status.detail}）" for status in missing)
     return RuntimeError(
-        f"模型尚未備妥：{detail}。請先按下 GUI 的「下載 / 更新模型」按鈕，"
+        f"模型尚未備妥：{detail}。請先在 App 按「下載模型」，"
         "或執行 python transcribe.py --download-models。"
     )
 
@@ -629,9 +611,8 @@ class DependencyStatus:
     install_hint: str | None = None
 
 
-# (import 名稱, requirements.txt 內對應套件名, 顯示用標籤)
+# (import 名稱, requirements.lock 內對應套件名, 顯示用標籤)
 REQUIRED_PYTHON_PACKAGES: tuple[tuple[str, str, str], ...] = (
-    ("customtkinter", "customtkinter", "GUI 介面套件 (customtkinter)"),
     ("mlx", "mlx", "Apple MLX 運算框架"),
     ("mlx_audio", "mlx-audio", "MLX 語音辨識套件 (mlx-audio)"),
     ("numpy", "numpy", "數值運算套件 (numpy)"),
@@ -648,7 +629,7 @@ REQUIRED_BINARIES: tuple[tuple[str, str, str], ...] = (
 
 
 def _requirement_line_for(pip_name: str) -> str:
-    """Return the exact pinned line from requirements.txt, else the bare name."""
+    """Return the exact pinned line from requirements.lock, else the bare name."""
 
     base = pip_name.split("[")[0].lower()
     req_file = PROJECT_DIR / "requirements.lock"
@@ -717,10 +698,6 @@ def check_dependencies() -> list[DependencyStatus]:
     return statuses
 
 
-def dependencies_ready() -> bool:
-    return all(status.installed for status in check_dependencies())
-
-
 def _resolve_install_targets(packages: Sequence[str] | None) -> list[str]:
     statuses = [s for s in check_dependencies() if s.kind == "python"]
     if packages is None:
@@ -729,109 +706,11 @@ def _resolve_install_targets(packages: Sequence[str] | None) -> list[str]:
     return [s.pip_requirement or s.key for s in statuses if s.key in wanted]
 
 
-class _LineTee:
-    """A writable that splits pip's printed output into report() calls.
-
-    pip's default progress bar overwrites itself with bare "\r" (no "\n"),
-    so it's treated as a line break too — otherwise it never shows up until
-    the whole install is done, sitting unseen in the buffer the entire time.
-    """
-
-    def __init__(self, report: Any) -> None:
-        self._report = report
-        self._buffer = ""
-
-    def write(self, chunk: str) -> int:
-        self._buffer += chunk.replace("\r", "\n")
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
-            line = line.rstrip()
-            if line:
-                self._report(line, None)
-        return len(chunk)
-
-    def flush(self) -> None:
-        pass
-
-    def isatty(self) -> bool:
-        return False
-
-
-def _install_python_packages_frozen(targets: list[str], report: Any) -> None:
-    """打包版 App 沒有可執行的 sys.executable -m pip；改成呼叫 pip 內部 API，
-    把套件裝進 PYLIBS_DIR，執行期再透過 sys.path 讀到（見檔頭的 bootstrap）。
-    """
-
-    import contextlib
-    import threading
-    import time as _time
-
-    try:
-        from pip._internal.cli.main import main as pip_main
-    except ImportError as exc:
-        raise RuntimeError(
-            "這個 App build 沒有內建 pip，無法自動安裝套件。請回報這個問題，"
-            "或改用原始碼＋requirements.txt 執行。"
-        ) from exc
-
-    PYLIBS_DIR.mkdir(parents=True, exist_ok=True)
-    args = [
-        "install",
-        "--upgrade",
-        "--target",
-        str(PYLIBS_DIR),
-        "--no-warn-script-location",
-        "--progress-bar",
-        "off",
-        *targets,
-    ]
-    tee = _LineTee(report)
-
-    # pip 內部用 logging/Rich 輸出，被 in-process 呼叫時不一定能可靠攔截到
-    # 逐行進度（依 pip 版本而異）；用心跳執行緒保證 GUI 進度條在等待期間
-    # 持續有動靜，而不是像卡住一樣停在 0%。
-    stop_heartbeat = threading.Event()
-
-    def _heartbeat() -> None:
-        started = _time.monotonic()
-        while not stop_heartbeat.wait(1.5):
-            report(f"安裝中…（已進行 {int(_time.monotonic() - started)} 秒）", None)
-
-    heartbeat_thread = threading.Thread(target=_heartbeat, daemon=True)
-    heartbeat_thread.start()
-    try:
-        with contextlib.redirect_stdout(tee), contextlib.redirect_stderr(tee):
-            try:
-                exit_code = pip_main(args)
-            except SystemExit as exc:
-                # pip 的內部 argparse 出錯（例如未來版本不接受某個參數）時，
-                # 會直接 sys.exit() 而不是回傳值；轉成一般例外，才不會把整個
-                # 呼叫端（GUI 背景執行緒／CLI）也跟著吞掉、卻沒有任何訊息。
-                exit_code = exc.code if isinstance(exc.code, int) else 1
-    finally:
-        stop_heartbeat.set()
-        heartbeat_thread.join(timeout=2.0)
-    if tee._buffer:
-        report(tee._buffer, None)
-    if exit_code != 0:
-        raise RuntimeError(f"pip install 失敗（exit code {exit_code}）：{', '.join(targets)}")
-
-    # 剛裝好的套件要能在這次執行期就被 find_spec/import 找到。
-    importlib.invalidate_caches()
-
-
 def install_python_packages(
     packages: Sequence[str] | None = None,
     progress: Any = None,
 ) -> None:
-    """安裝目前缺少（或指定）的必要 Python 套件。
-
-    一般以原始碼執行：跑 `sys.executable -m pip install ...`，裝進當前
-    venv，行為和過去一樣。打包成 App 時：sys.executable 是凍結後的執行檔本
-    身，不是可用的直譯器，改成呼叫 pip 內部 API 把套件裝進
-    ~/Library/Application Support/TaiwanSubtitle/pylibs，執行期用 sys.path
-    接上去（跟 AI 模型一樣，App 本體不包含這些套件，第一次使用才下載）。
-    """
+    """安裝目前缺少（或指定）的必要 Python 套件，裝進目前的 venv。"""
 
     report = _progress_reporter(progress)
     targets = _resolve_install_targets(packages)
@@ -841,11 +720,6 @@ def install_python_packages(
         return
 
     report(f"開始安裝：{', '.join(targets)}", 0.0)
-
-    if getattr(sys, "frozen", False):
-        _install_python_packages_frozen(targets, report)
-        report("Python 套件安裝完成。", 1.0)
-        return
 
     # 使用列表而非字符串格式避免 shell 解析問題
     command = [sys.executable, "-m", "pip", "install", "--upgrade", *targets]
@@ -869,54 +743,6 @@ def install_python_packages(
     if process.returncode != 0:
         raise RuntimeError(f"pip install 失敗（exit code {process.returncode}）：{', '.join(targets)}")
     report("Python 套件安裝完成。", 1.0)
-
-
-def install_binary(binary_name: str, brew_package: str, progress: Any = None) -> None:
-    """Install one system tool via Homebrew; raises with guidance if brew is absent."""
-
-    report = _progress_reporter(progress)
-    brew = shutil.which("brew")
-
-    if not brew:
-        for common_path in [f"{p}/brew" for p in HOMEBREW_BIN_PATHS]:
-            if Path(common_path).exists():
-                brew = common_path
-                break
-
-    if not brew:
-        raise RuntimeError(
-            f"找不到 Homebrew，無法自動安裝 {binary_name}。\n"
-            f"請先安裝 Homebrew (https://brew.sh)，\n"
-            f"再執行：brew install {brew_package}"
-        )
-    report(f"開始安裝：brew install {brew_package}", 0.0)
-    process = subprocess.Popen(
-        [brew, "install", brew_package],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    if process.stdout is None:
-        raise RuntimeError("brew process stdout is None")
-    try:
-        for line in process.stdout:
-            line = line.rstrip()
-            if line:
-                report(line, None)
-    finally:
-        process.stdout.close()
-    process.wait()
-    if process.returncode != 0:
-        raise RuntimeError(f"brew install {brew_package} 失敗（exit code {process.returncode}）")
-
-    # 安裝完成後更新 PATH，讓後續 inspect_binary() 的 subprocess 檢查能成功
-    current_paths = os.environ.get("PATH", "").split(":")
-    paths_to_add = [p for p in HOMEBREW_BIN_PATHS if p not in current_paths]
-    if paths_to_add:
-        os.environ["PATH"] = ":".join(paths_to_add + current_paths)
-
-    report(f"{binary_name} 安裝完成。", 1.0)
 
 
 def _run_command(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -2060,6 +1886,7 @@ def run_transcription(
     started = time.perf_counter()
     media = probe_media(input_path)
     output_dir = Path(output_dir).expanduser().resolve() if output_dir else media.path.parent
+    output_dir.mkdir(parents=True, exist_ok=True)  # disk_usage 需要目錄已存在
 
     # Check disk space early, before consuming resources
     try:
@@ -2380,35 +2207,5 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-# transcribe.py 最底部
-
-def transcribe_file(
-    file_path: str,
-    output_dir: str | Path | None = None,
-    allow_download: bool = False,
-):
-    """供 GUI 呼叫的轉錄入口函式。
-
-    模型必須事前用 download_models() 備妥；allow_download 預設 False，
-    因此轉錄途中不會突然開始下載。
-    """
-
-    paths, _bundle = run_transcription(
-        input_path=Path(file_path),
-        output_dir=Path(output_dir) if output_dir else None,
-        verbose=True,
-        allow_download=allow_download,
-    )
-    return paths[0]  # 回傳產出的 SRT 檔案路徑
-
-
 if __name__ == "__main__":
-    import multiprocessing
-
-    # 若這支檔案本身也被凍結打包成獨立 CLI 執行檔，sys.executable 就是它
-    # 自己而不是通用的 python 直譯器；freeze_support() 是官方建議的標準
-    # 防護，避免 multiprocessing 內部（如 resource_tracker）想 spawn 輔助
-    # 行程時失敗。以原始碼執行時這行完全沒有作用。
-    multiprocessing.freeze_support()
-
     raise SystemExit(main())

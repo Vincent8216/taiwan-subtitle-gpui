@@ -49,7 +49,8 @@ fi
 echo "== 啟動視窗（第一次編譯約 1～2 分鐘，請稍候）=="
 cargo run --quiet
 rc=$?
-# 結束碼 128 以上代表被使用者中止（Ctrl-C、關閉終端機），不算錯誤。
-if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ]; then
+# 130 / 143 是 SIGINT / SIGTERM（Ctrl-C、關閉終端機）造成的中止，不算錯誤；
+# 其他訊號（例如 134 SIGABRT、139 SIGSEGV）是程式崩潰，要讓使用者看到。
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 130 ] && [ "$rc" -ne 143 ]; then
     die "程式無法編譯或執行。" "詳細錯誤見上方輸出；若是 Rust 相關錯誤，請更新 Rust：rustup update"
 fi

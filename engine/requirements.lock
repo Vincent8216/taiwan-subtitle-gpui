@@ -19,10 +19,6 @@ cffi==2.1.1
     #   soundfile
 click==8.5.0
     # via huggingface-hub
-customtkinter==6.0.0
-    # via -r requirements.in
-darkdetect==0.8.0
-    # via customtkinter
 filelock==3.32.6
     # via huggingface-hub
 fsspec==2026.7.0
@@ -70,7 +66,6 @@ opencc-python-reimplemented==0.1.7
     # via -r requirements.in
 packaging==26.3
     # via
-    #   customtkinter
     #   huggingface-hub
     #   transformers
 pycparser==3.0
