@@ -5,7 +5,9 @@
 
 ## 來源與授權
 
-本專案 fork 自 **appfromape** 建立的原始專案，GUI 版也是由同一來源 fork 而來。
+本專案 fork 自上游專案 <https://github.com/appfromapexxx/taiwan-subtitle>（由 appfromape 建立）。
+上游專案**沒有標示授權條款**，本專案沿用其程式碼，因此**授權尚未確定**：使用、修改或散布前，請先取得原作者的同意。本專案不另外指定授權。
+
 GUI 版（Python + CustomTkinter）維護於 <https://github.com/Vincent8216/taiwan-subtitle-gui>。
 本專案是以 gpui 重寫介面，轉錄引擎（`engine/transcribe.py`）沿用 GUI 版的程式碼。
 
