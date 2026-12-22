@@ -585,7 +585,7 @@ impl Render for App {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("環境"))
+            .child(div().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("環境"))
             .child(deps_summary)
             .children(deps_details)
             .child(models_summary)
@@ -598,7 +598,7 @@ impl Render for App {
             .flex_row()
             .items_center()
             .justify_between()
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("記錄"))
+            .child(div().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("記錄"))
             .child(
                 Button::new("log-toggle")
                     .small()
