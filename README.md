@@ -5,15 +5,15 @@
 
 ## 來源與授權
 
-本專案 fork 自 **appfromape** 建立的原始專案（GUI 版 fork 來源）。
+本專案 fork 自 **appfromape** 建立的原始專案，GUI 版也是由同一來源 fork 而來。
 GUI 版（Python + CustomTkinter）維護於 <https://github.com/Vincent8216/taiwan-subtitle-gui>。
 本專案是以 gpui 重寫介面，轉錄引擎（`engine/transcribe.py`）沿用 GUI 版的程式碼。
 
 ## 適用環境
 
 - **Apple Silicon Mac**（M1 / M2 / M3 / M4 系列）。Intel Mac 不支援。
-- macOS 12.0 以上
-- 約 **5 GB** 磁碟空間（AI 模型約 2.4 GB）
+- macOS 15.0 以上（目前鎖定的 MLX 0.32.2 安裝檔只提供 macOS 15 以上）
+- 需要足夠的磁碟空間（AI 模型約 2.4 GB）
 - 第一次安裝需要網路
 
 ---
@@ -55,7 +55,7 @@ cd taiwan-subtitle-gpui
 
 在 Finder 裡**雙擊 `啟動.command`**。
 
-- 第一次會自動建立 Python 環境、安裝套件、編譯程式，需要 **5～10 分鐘**，請等它跑完。
+- 第一次會自動建立 Python 環境、安裝套件、編譯程式，需要一段時間（依網路與機器而定），請等它跑完。
 - 終端機會顯示進度。看到字幕轉錄的視窗出現就成功了。
 - 如果 macOS 說「無法打開，因為無法驗證開發者」：**右鍵點 `啟動.command` → 開啟**。
 
@@ -74,7 +74,7 @@ cd taiwan-subtitle-gpui
 
 1. 兩項都就緒後，按「選擇影音檔並開始轉錄…」。
 2. 選擇影片或音訊檔（mp4、mov、mkv、mp3、wav、m4a 等）。
-3. 等待進度條跑完。所需時間約為音訊長度的 **1/4～1/6**（M1 / 16 GB：1 小時約 10～15 分鐘）。
+3. 等待進度條跑完。所需時間依音訊長度與機器而定，可在「記錄」區看到目前進度。
 4. 字幕會存在**影音檔的同一個資料夾**，檔名相同、副檔名為 `.srt`、`.txt`、`.json`。
 
 ---
@@ -111,7 +111,6 @@ cd taiwan-subtitle-gpui
 ## 已知限制
 
 - 只支援 **Apple Silicon** Mac（語音模型依賴 MLX 框架）。
-- 只支援**單一語言**的音訊；廣東話、台語、華語混在同一段時準確度會下降。
 - 不支援即時轉錄（邊錄邊轉）。
 - 尚未公證，首次開啟需要右鍵 → 開啟。
 
@@ -132,6 +131,7 @@ taiwan-subtitle-gpui/
     ├── test/             引擎單元測試
     ├── .venv/            虛擬環境（不進版控）
     ├── config.json       使用者設定，例如模型位置（不進版控）
+    ├── tmp/              執行期暫存（不進版控）
     └── models/           模型快取，約 2.4 GB（不進版控）
 ```
 
