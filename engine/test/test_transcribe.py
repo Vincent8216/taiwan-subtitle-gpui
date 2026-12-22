@@ -200,10 +200,6 @@ class SubtitleTests(unittest.TestCase):
             validate_cues(cues, duration=2.0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RejectCacheSubfolderTest(unittest.TestCase):
     def test_accepts_model_root(self):
         from pathlib import Path
@@ -214,3 +210,29 @@ class RejectCacheSubfolderTest(unittest.TestCase):
         for bad in ("/x/huggingface/hub", "/x/hub/models--mlx-community--Qwen3-ForcedAligner-0.6B-8bit"):
             with self.subTest(path=bad), self.assertRaises(ValueError):
                 _reject_cache_subfolder(Path(bad))
+
+
+class SetModelDirTest(unittest.TestCase):
+    def test_move_existing_into_empty_hub_does_not_nest(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        import transcribe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_dir, new_dir = root / "old", root / "new"
+            (old_dir / "hub" / "models--x" / "blobs").mkdir(parents=True)
+            (old_dir / "hub" / "models--x" / "blobs" / "f").write_text("w")
+            (new_dir / "hub").mkdir(parents=True)  # 目標已有空的 hub
+            with mock.patch.object(transcribe, "get_model_dir", return_value=old_dir), \
+                    mock.patch.object(transcribe, "save_config"), \
+                    mock.patch.dict(os.environ):
+                transcribe.set_model_dir(new_dir, move_existing=True)
+            self.assertTrue((new_dir / "hub" / "models--x" / "blobs" / "f").is_file())
+            self.assertFalse((new_dir / "hub" / "hub").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

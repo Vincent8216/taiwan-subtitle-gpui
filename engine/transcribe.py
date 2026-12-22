@@ -278,6 +278,9 @@ def set_model_dir(
                     "請改選空資料夾，或關閉「搬移現有模型」再試一次。"
                 )
             report(f"搬移模型快取：{old_hub} -> {new_hub}", None)
+            # 目標已存在（即使是空的）時 shutil.move 會把來源放進去，變成 hub/hub。
+            if new_hub.exists():
+                new_hub.rmdir()
             shutil.move(str(old_hub), str(new_hub))
             report("搬移完成。", 1.0)
 
